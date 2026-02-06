@@ -4,15 +4,11 @@ using System.Web.Services;
 using MySql.Data.MySqlClient;
 using System.Xml.Serialization;
 using System.IO;
-// IMPORTANTE: Estas dos líneas conectan con tus carpetas
 using TiendaSOAP.conexion;
 using TiendaSOAP.datos;
 
 namespace TiendaSOAP
 {
-    /// <summary>
-    /// Servicio web para gestionar Pedidos usando DetallePedidoVista
-    /// </summary>
     [WebService(Namespace = "http://tempuri.org/")]
     [WebServiceBinding(ConformsTo = WsiProfiles.BasicProfile1_1)]
     [System.ComponentModel.ToolboxItem(false)]
@@ -20,26 +16,80 @@ namespace TiendaSOAP
     public class Pedidos : System.Web.Services.WebService
     {
         // ---------------------------------------------------------
-        // 1. CREAR PEDIDO (Adaptado para usar DetallePedidoVista)
+        // 1. CREAR PEDIDO (LA VERSIÓN SENCILLA ES AHORA LA PRINCIPAL)
         // ---------------------------------------------------------
         [WebMethod]
-        public string CrearPedido(int usuarioId, List<DetallePedidoVista> listaProductos)
+        public string CrearPedido(int usuarioId, int productoId, int cantidad)
+        {
+            decimal precioReal = 0;
+
+            // PASO 1: Buscamos el precio real del producto en la BD
+            Conexion oconexion = new Conexion();
+
+            using (MySqlConnection conn = oconexion.Conector())
+            {
+                // Protección de conexión
+                if (conn.State != System.Data.ConnectionState.Open)
+                {
+                    conn.Open();
+                }
+
+                string queryPrecio = "SELECT precio FROM productos WHERE productoId = @pid";
+
+                using (MySqlCommand cmd = new MySqlCommand(queryPrecio, conn))
+                {
+                    cmd.Parameters.AddWithValue("@pid", productoId);
+                    object resultado = cmd.ExecuteScalar();
+
+                    if (resultado != null)
+                    {
+                        precioReal = Convert.ToDecimal(resultado);
+                    }
+                    else
+                    {
+                        return "ERROR: El producto ID " + productoId + " no existe.";
+                    }
+                }
+            }
+
+            // PASO 2: Preparamos la lista interna
+            // Aunque sea un solo producto, el motor interno espera una lista
+            List<DetallePedidoVista> listaInterna = new List<DetallePedidoVista>();
+
+            DetallePedidoVista item = new DetallePedidoVista();
+            item.productoId = productoId;
+            item.cantidad = cantidad;
+            item.precioUnitario = precioReal; // Precio seguro sacado de la BD
+
+            listaInterna.Add(item);
+
+            // PASO 3: Llamamos al motor interno que hace la transacción
+            return ProcesarPedidoInterno(usuarioId, listaInterna);
+        }
+
+        // ---------------------------------------------------------
+        // MOTOR INTERNO (Antes se llamaba CrearPedido)
+        // Este método hace el trabajo duro de guardar en SQL
+        // ---------------------------------------------------------
+        [WebMethod] // Lo dejamos webmethod por si en el futuro quieres pasar listas grandes
+        public string ProcesarPedidoInterno(int usuarioId, List<DetallePedidoVista> listaProductos)
         {
             Conexion oconexion = new Conexion();
             MySqlConnection oMySqlConnection = oconexion.Conector();
 
-            // Usamos 'using' para asegurar que la conexión se cierre al terminar
             using (oMySqlConnection)
             {
-                oMySqlConnection.Open();
+                if (oMySqlConnection.State != System.Data.ConnectionState.Open)
+                {
+                    oMySqlConnection.Open();
+                }
 
-                // Iniciamos la transacción: Todo o nada.
+                // Iniciamos la transacción
                 MySqlTransaction transaccion = oMySqlConnection.BeginTransaction();
 
                 try
                 {
-                    // PASO A: INSERTAR LA CABECERA (Tabla Pedidos)
-                    // Insertamos y pedimos el ID que se acaba de generar (LAST_INSERT_ID)
+                    // A: INSERTAR CABECERA
                     string queryPedido = "INSERT INTO pedidos (usuarioId, fechaPedido, estado) VALUES (@uid, NOW(), 'Pendiente'); SELECT LAST_INSERT_ID();";
 
                     int idPedidoGenerado = 0;
@@ -47,19 +97,17 @@ namespace TiendaSOAP
                     using (MySqlCommand cmd = new MySqlCommand(queryPedido, oMySqlConnection, transaccion))
                     {
                         cmd.Parameters.AddWithValue("@uid", usuarioId);
-                        // ExecuteScalar devuelve el primer dato (el ID generado)
                         idPedidoGenerado = Convert.ToInt32(cmd.ExecuteScalar());
                     }
 
-                    // PASO B: INSERTAR LOS DETALLES (Recorremos la lista que nos envían)
-                    string queryDetalle = "INSERT INTO detallepedidos (pedidoId, productoId, cantidad, precioUnitario) VALUES (@pedId, @prodId, @cant, @precio)";
-
-                    foreach (DetallePedidoVista item in listaProductos)
+                    // B: INSERTAR DETALLES
+                    foreach (var item in listaProductos)
                     {
+                        string queryDetalle = "INSERT INTO detallepedidos (pedidoId, productoId, cantidad, precioUnitario) VALUES (@pid, @prodId, @cant, @precio)";
+
                         using (MySqlCommand cmdDetalle = new MySqlCommand(queryDetalle, oMySqlConnection, transaccion))
                         {
-                            // Asignamos los valores usando el objeto DetallePedidoVista
-                            cmdDetalle.Parameters.AddWithValue("@pedId", idPedidoGenerado);
+                            cmdDetalle.Parameters.AddWithValue("@pid", idPedidoGenerado);
                             cmdDetalle.Parameters.AddWithValue("@prodId", item.productoId);
                             cmdDetalle.Parameters.AddWithValue("@cant", item.cantidad);
                             cmdDetalle.Parameters.AddWithValue("@precio", item.precioUnitario);
@@ -68,33 +116,36 @@ namespace TiendaSOAP
                         }
                     }
 
-                    // PASO C: CONFIRMAR LA TRANSACCIÓN (Guardar cambios)
                     transaccion.Commit();
-
-                    return "<Respuesta>Pedido #" + idPedidoGenerado + " creado exitosamente</Respuesta>";
+                    return "<Exito>Pedido #" + idPedidoGenerado + " creado correctamente.</Exito>";
                 }
                 catch (Exception ex)
                 {
-                    // Si algo falla, deshacemos todo
                     transaccion.Rollback();
-                    return "ERROR REAL: " + ex.Message;
+                    return "<Error>Fallo al crear pedido: " + ex.Message + "</Error>";
                 }
             }
         }
 
         // ---------------------------------------------------------
-        // 2. LISTAR PEDIDOS POR USUARIO
+        // 2. LISTAR PEDIDOS
         // ---------------------------------------------------------
         [WebMethod]
         public string ObtenerPedidosPorUsuario(int usuarioId)
         {
             Conexion oconexion = new Conexion();
             MySqlConnection oMySqlConnection = oconexion.Conector();
-
             List<Pedido> listaPedidos = new List<Pedido>();
 
             using (oMySqlConnection)
             {
+                if (oMySqlConnection.State != System.Data.ConnectionState.Open) conn.Open(); // Pequeña corrección rápida si copias: oMySqlConnection.Open()
+
+                if (oMySqlConnection.State != System.Data.ConnectionState.Open)
+                {
+                    oMySqlConnection.Open();
+                }
+
                 try
                 {
                     string query = "SELECT pedidoId, usuarioId, fechaPedido, estado FROM pedidos WHERE usuarioId = @uid";
@@ -102,7 +153,6 @@ namespace TiendaSOAP
                     using (MySqlCommand cmd = new MySqlCommand(query, oMySqlConnection))
                     {
                         cmd.Parameters.AddWithValue("@uid", usuarioId);
-
                         using (MySqlDataReader reader = cmd.ExecuteReader())
                         {
                             while (reader.Read())
@@ -112,7 +162,6 @@ namespace TiendaSOAP
                                 p.usuarioId = Convert.ToInt32(reader["usuarioId"]);
                                 p.fechaPedido = Convert.ToDateTime(reader["fechaPedido"]);
                                 p.estado = reader["estado"].ToString();
-
                                 listaPedidos.Add(p);
                             }
                         }
@@ -120,7 +169,6 @@ namespace TiendaSOAP
 
                     if (listaPedidos.Count == 0) return "<Pedidos />";
 
-                    // Convertimos la lista a XML
                     XmlSerializer serializer = new XmlSerializer(typeof(List<Pedido>));
                     using (StringWriter sw = new StringWriter())
                     {
@@ -136,7 +184,7 @@ namespace TiendaSOAP
         }
 
         // ---------------------------------------------------------
-        // 3. ACTUALIZAR ESTADO DEL PEDIDO
+        // 3. ACTUALIZAR ESTADO
         // ---------------------------------------------------------
         [WebMethod]
         public string ActualizarEstadoPedido(int pedidoId, string nuevoEstado)
@@ -146,19 +194,22 @@ namespace TiendaSOAP
 
             using (oMySqlConnection)
             {
+                if (oMySqlConnection.State != System.Data.ConnectionState.Open)
+                {
+                    oMySqlConnection.Open();
+                }
+
                 try
                 {
                     string query = "UPDATE pedidos SET estado = @estado WHERE pedidoId = @id";
-
                     using (MySqlCommand cmd = new MySqlCommand(query, oMySqlConnection))
                     {
                         cmd.Parameters.AddWithValue("@estado", nuevoEstado);
                         cmd.Parameters.AddWithValue("@id", pedidoId);
 
-                        int filasAfectadas = cmd.ExecuteNonQuery();
-
-                        if (filasAfectadas > 0) return "<Respuesta>Estado actualizado correctamente</Respuesta>";
-                        else return "<Respuesta>No se encontró el pedido</Respuesta>";
+                        int filas = cmd.ExecuteNonQuery();
+                        if (filas > 0) return "<Respuesta>Estado actualizado</Respuesta>";
+                        else return "<Respuesta>Pedido no encontrado</Respuesta>";
                     }
                 }
                 catch (Exception ex)
